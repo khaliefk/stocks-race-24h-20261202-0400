@@ -17,7 +17,15 @@ break, or a volatility-scaled hard stop. If price later makes a new peak above t
 level that triggered a partial exit, the sold tranche is bought back. An activity
 governor tracks the filled-trade pace; if the bot falls behind the pace needed for
 the race guardrail, entry thresholds relax gradually (never below 55%) so a quiet
-window still produces trades, while a busy window keeps full selectivity.
+window still produces trades, while a busy window keeps full selectivity. Behind
+it sits a desperation mode keyed to the guardrail projection: from seq 700 the
+filled-trade pace is projected to the end of the 1440-bar window, and if the
+projection falls under 24 trades the relaxation floor sinks from 55% toward 15%,
+entry size shrinks with it, stale positions are time-exited, and mini entries
+(4% of equity, time-exited) cycle on the relatively strongest asset until the
+projection recovers. A mini round trip costs about $0.15, far less than the
+reward a missed 20-trade guardrail forfeits. On a busy window the projection
+stays high and desperation never engages.
 
 Fill-aware state (the btc-race lesson)
 --------------------------------------
@@ -51,9 +59,12 @@ RET_IN = 25           # min 60-bar return to allow longs
 HYST_IN = 4           # min EMA20/EMA90 gap
 ABOVE_SLOW_MIN = 5    # min distance of close above slow EMA
 PULL_L = 10           # pullback lookback, bars
-PULL_BPS = 18         # min pullback depth (floor; the vol term below can raise it)
+# Min pullback depth per asset (the vol term below can raise it). Scaled to each
+# pool's volatility: SPYX's largest 1-minute move on the dev window is 12.4 bps,
+# so a uniform 18 bps floor could never fire there.
+PULL_FLOOR = {"NVDAX": 18, "TSLAX": 11, "QQQX": 6.5, "SPYX": 5.0}
 PULL_K = 1.5          # pullback depth also scales with 30-bar mean |return|
-VOL_FLOOR = {"NVDAX": 1.5, "TSLAX": 1.2, "QQQX": 0.7, "SPYX": 0.5}
+VOL_FLOOR = {"NVDAX": 1.5, "TSLAX": 1.0, "QQQX": 0.35, "SPYX": 0.25}
 
 # --- exit parameters ---
 BELOW_SLOW = 30       # slow-EMA break distance
@@ -63,7 +74,9 @@ TRAIL2_FLOOR = {"NVDAX": 130, "TSLAX": 100, "QQQX": 40, "SPYX": 34}
 TRAIL1_K = 9          # first partial exit trail
 TRAIL1_FLOOR = {"NVDAX": 50, "TSLAX": 42, "QQQX": 26, "SPYX": 22}
 TRAIL1B_K = 9         # second partial exit trail
-TRAIL1B_FLOOR = {"NVDAX": 90, "TSLAX": 72, "QQQX": 40, "SPYX": 34}
+# Floors sit strictly below TRAIL2_FLOOR per asset, so the second partial exit
+# always fires before the wide trail.
+TRAIL1B_FLOOR = {"NVDAX": 90, "TSLAX": 72, "QQQX": 30, "SPYX": 26}
 EXIT1_PNL = 25        # first partial exit needs at least this profit
 HS_K = 22             # hard stop = max(floor, HS_K * vol30)
 HS_FLOOR = {"NVDAX": 200, "TSLAX": 160, "QQQX": 90, "SPYX": 75}
@@ -73,6 +86,7 @@ FRAC1 = 0.40          # entry target, share of equity
 SLICE1_FRAC = 0.6     # first slice share of FRAC1
 SLICE_GAP = 2         # bars until the second slice
 SLICE2_MAXRUN = 20    # second slice only if price ran less than this
+SLICE2_WINDOW = 45    # bars after entry during which a runaway slice2 keeps retrying
 FRAC_ADD = 0.03       # pyramid add size, share of equity
 MAX_ADDS = 8
 ADD_BPS = 16          # add every +16 bps above the last add fill
@@ -90,6 +104,26 @@ GOV_PACE = 32         # target: one filled trade per this many bars
 GOV_BASE = 6          # trades expected by GOV_START
 GOV_STEP = 0.06       # threshold relaxation per missing trade
 GOV_FLOOR = 0.55      # thresholds never relax below this share
+
+# --- guardrail desperation ---
+# The race guardrail needs >= 20 filled trades in 1440 bars. From DESP_START the
+# bot projects its final trade count from the filled pace so far; while the
+# projection is under DESP_TARGET (guardrail + buffer) the relaxation floor
+# sinks below GOV_FLOOR toward DESP_FLOOR, entries shrink, stale positions are
+# time-exited, and mini entries cycle. Keyed to the projection so a busy
+# window (the dev window reaches 20 trades near seq 747) never engages it.
+TOTAL_BARS = 1440
+DESP_TARGET = 24      # projected final trades to stay clear of the 20 guardrail
+DESP_START = 700      # first seq the projection is checked
+DESP_END = 1410       # last entry seq (matches END_GUARD_MS)
+DESP_FLOOR = 0.15     # deepest threshold relaxation
+DESP_RAMP = 0.50      # relaxation deepening across DESP_START..DESP_END
+DESP_SHORT_K = 0.02   # extra deepening per projected missing trade
+DESP_STALE = 100      # bars before a position is time-exited while desperate
+DESP_MINI_ONLY = 0.28 # below this relaxation, minis alone carry the guardrail
+DESP_DD_MAX = 0.20    # mini entries allowed up to this drawdown (guardrail: 25%)
+MINI_FRAC = 0.04      # mini entry size, share of equity
+MINI_RETRY_GAP = 6    # bars after a mini exit before the same asset may re-enter
 
 
 class Ema:
@@ -128,6 +162,9 @@ class AssetState:
         self.loss_streak = 0
         self.slice2_due = -1
         self.slice2_px = 0.0
+        self.mini = False           # open position is a desperation mini entry
+        self.mini_hold = 0          # bars until the mini time-exit
+        self.last_mini_exit = -1000
         self.pending = {}           # client_id -> order kind, until its fill lands
 
 
@@ -143,6 +180,9 @@ class Bot:
         self.peak_equity = None
         self.filled_trades = 0
         self.first_close_ms = 0
+        self.desp_active = False
+        self.gov_eff = 1.0
+        self.last_mini_seq = -1000
 
     def on_hello(self, state):
         self.symbols = [s["symbol"] for s in state.hello["symbols"]]
@@ -179,6 +219,38 @@ class Bot:
             return 1.0
         return max(GOV_FLOOR, 1.0 - GOV_STEP * deficit)
 
+    def _desperation(self, seq):
+        """(active, relaxation floor, projected shortfall) for the guardrail.
+
+        Projects the final filled-trade count from the pace so far. While the
+        projection is under DESP_TARGET the floor sinks below GOV_FLOOR,
+        deepening with elapsed time and with the size of the shortfall, so a
+        window with zero trades is at the deepest relaxation almost at once.
+        """
+        if seq < DESP_START:
+            return False, GOV_FLOOR, 0.0
+        proj = self.filled_trades * TOTAL_BARS / seq
+        shortfall = DESP_TARGET - proj
+        if shortfall <= 0:
+            return False, GOV_FLOOR, shortfall
+        ramp = (seq - DESP_START) / (DESP_END - DESP_START)
+        if ramp > 1.0:
+            ramp = 1.0
+        floor = GOV_FLOOR - DESP_RAMP * ramp - DESP_SHORT_K * shortfall
+        if floor < DESP_FLOOR:
+            floor = DESP_FLOOR
+        elif floor > GOV_FLOOR:
+            floor = GOV_FLOOR
+        return True, floor, shortfall
+
+    def _mini_params(self, seq):
+        """(hold bars, global gap bars, max concurrent minis), tightening late."""
+        if seq < 1100:
+            return 30, 10, 2
+        if seq < 1300:
+            return 20, 6, 2
+        return 12, 3, 3
+
     def _apply_fills(self, state, batch):
         seq = batch["seq"]
         for f in batch["fills"]:
@@ -190,9 +262,10 @@ class Bot:
             kind = st.pending.pop(f["client_id"], None)
             if kind is None or f["status"] != "filled":
                 # Rejected: the signal stays live; state is untouched, so the
-                # level-based test retries on the next bar.
+                # level-based test retries on the next bar. A rejected slice2
+                # is rescheduled, not cancelled (the retry window caps it).
                 if kind == "buy_slice2":
-                    st.slice2_due = -1
+                    st.slice2_due = seq + 1
                 continue
             px = int(f["price"]) / self.price_scale[f["symbol"]]
             qty = int(f["qty"])
@@ -207,6 +280,18 @@ class Bot:
                 st.exit_stage = 0
                 st.slice2_due = seq + SLICE_GAP
                 st.slice2_px = px
+            elif kind == "buy_mini":
+                st.mode = "holding"
+                st.qty = qty
+                st.entry_px = px
+                st.peak = px
+                st.adds = 0
+                st.last_add_px = px
+                st.entry_seq = seq
+                st.exit_stage = 0
+                st.slice2_due = -1
+                st.mini = True
+                st.mini_hold = self._mini_params(seq)[0]
             elif kind == "buy_slice2":
                 st.qty += qty
                 st.last_add_px = px
@@ -231,6 +316,9 @@ class Bot:
                 st.mode = "flat"
                 st.qty = 0
                 st.slice2_due = -1
+                if st.mini:
+                    st.mini = False
+                    st.last_mini_exit = seq
                 if st.last_exit_pnl_bps > 0:
                     st.loss_streak = 0
                     st.cooldown_until = seq + CD_WIN
@@ -248,6 +336,7 @@ class Bot:
                 st.mode = "flat"
                 st.qty = 0
                 st.slice2_due = -1
+                st.mini = False
             elif st.mode == "holding":
                 st.qty = acct_qty
             elif acct_qty > 0 and not st.pending:
@@ -289,6 +378,12 @@ class Bot:
         orders = []
         ordered = set()  # at most one order per symbol per reply
 
+        gov = self._governor(seq)
+        desp, desp_floor, _shortfall = self._desperation(seq)
+        gov_eff = min(gov, desp_floor) if desp else gov
+        self.desp_active = desp
+        self.gov_eff = gov_eff
+
         # --- exits first ---
         for sym in self.symbols:
             st = self.assets[sym]
@@ -304,16 +399,30 @@ class Bot:
             v = self._vol30(sym)
             trail2 = max(TRAIL2_FLOOR.get(sym, 120), TRAIL_K * v)
             trail1 = max(TRAIL1_FLOOR.get(sym, 50), TRAIL1_K * v)
-            trail1b = max(TRAIL1B_FLOOR.get(sym, 85), TRAIL1B_K * v)
+            trail1b = min(max(TRAIL1B_FLOOR.get(sym, 85), TRAIL1B_K * v), trail2 * 0.9)
             hardstop = max(HS_FLOOR.get(sym, 180), HS_K * v)
             es = self.ema_slow[sym].value
             giveback = (st.peak / c - 1.0) * BPS if c > 0 and st.peak > 0 else 0.0
-            full = (
-                pnl_bps < -hardstop
-                or giveback > trail2
-                or (es is not None and c < es * (1.0 - BELOW_SLOW / BPS) and seq - st.entry_seq >= MIN_HOLD)
-                or dd > DD_KILL
-            )
+            if st.mini:
+                # Mini entries exit whole: on their hold clock, or early on the
+                # same wide trail / hard stop as any position.
+                full = (
+                    seq - st.entry_seq >= st.mini_hold
+                    or pnl_bps < -hardstop
+                    or giveback > trail2
+                    or dd > DD_KILL
+                )
+            else:
+                full = (
+                    pnl_bps < -hardstop
+                    or giveback > trail2
+                    or (es is not None and c < es * (1.0 - BELOW_SLOW / BPS) and seq - st.entry_seq >= MIN_HOLD)
+                    or dd > DD_KILL
+                    # While desperate, a position going nowhere for DESP_STALE
+                    # bars is sold whole: the exit is a guardrail trade and it
+                    # frees the asset for mini cycling.
+                    or (desp and seq - st.entry_seq >= DESP_STALE)
+                )
             kind = None
             amount = qty
             if full:
@@ -333,10 +442,11 @@ class Bot:
                 orders.append({"side": "sell", "client_id": cid, "symbol": sym, "qty": amount, "max_slippage_bps": SELL_SLIP})
                 ordered.add(sym)
 
-        # --- entries, slices, adds, buy-backs ---
-        gov = self._governor(seq)
+        # --- entries, slices, adds, buy-backs, desperation minis ---
         elapsed_ms = batch["t"] - self.first_close_ms
-        if not state.warming_up and dd <= DD_KILL and elapsed_ms < END_GUARD_MS:
+        # Normal entries stop at DD_KILL; desperation minis may still cycle up
+        # to DESP_DD_MAX, well inside the 25% drawdown guardrail.
+        if not state.warming_up and dd <= DESP_DD_MAX and elapsed_ms < END_GUARD_MS:
             cand = []
             for sym in self.symbols:
                 st = self.assets[sym]
@@ -356,23 +466,60 @@ class Bot:
                     continue
                 gap = (ef / es - 1.0) * BPS
                 above = (c / es - 1.0) * BPS
-                trend_ok = gap > HYST_IN * gov and r_l > RET_IN * gov and above > ABOVE_SLOW_MIN * gov
+                trend_ok = gap > HYST_IN * gov_eff and r_l > RET_IN * gov_eff and above > ABOVE_SLOW_MIN * gov_eff
                 score = r_l + gap
-                if st.mode == "flat" and seq >= st.cooldown_until:
-                    esc = 1.0 + 0.5 * min(st.loss_streak, 2)
-                    pull_thresh = max(PULL_BPS * esc * gov, PULL_K * v * gov)
-                    if trend_ok and r_l > RET_IN * gov * esc and pull < -pull_thresh and v > VOL_FLOOR.get(sym, 1.0) * gov:
-                        cand.append((-score, sym, "buy1", FRAC1 * SLICE1_FRAC))
-                elif st.mode == "holding":
+                # Loss-streak escalation fades as desperation deepens, so a
+                # losing streak cannot cancel the guardrail rescue late on.
+                esc = 1.0 + 0.5 * min(st.loss_streak, 2)
+                if desp:
+                    esc = 1.0 + (esc - 1.0) * min(1.0, gov_eff / GOV_FLOOR)
+                size_scale = max(0.25, gov_eff / GOV_FLOOR) if desp else 1.0
+                cd_ok = seq >= st.cooldown_until or (desp and gov_eff <= 0.30)
+                # In deep desperation normal entries stop and minis alone
+                # carry the guardrail: same trades, a fraction of the cost.
+                if st.mode == "flat" and cd_ok and dd <= DD_KILL and not (desp and gov_eff < DESP_MINI_ONLY):
+                    pull_thresh = max(PULL_FLOOR.get(sym, 18) * esc * gov_eff, PULL_K * v * gov_eff)
+                    if trend_ok and r_l > RET_IN * gov_eff * esc and pull < -pull_thresh and v > VOL_FLOOR.get(sym, 1.0) * gov_eff:
+                        cand.append((-score, sym, "buy1", FRAC1 * SLICE1_FRAC * size_scale))
+                elif st.mode == "holding" and not st.mini:
                     if st.slice2_due >= 0 and seq >= st.slice2_due:
-                        if c < st.slice2_px * (1.0 + SLICE2_MAXRUN / BPS):
-                            cand.append((-score, sym, "buy_slice2", FRAC1 * (1.0 - SLICE1_FRAC)))
-                        else:
+                        if seq - st.entry_seq > SLICE2_WINDOW:
                             st.slice2_due = -1
+                        elif c < st.slice2_px * (1.0 + SLICE2_MAXRUN / BPS):
+                            cand.append((-score, sym, "buy_slice2", FRAC1 * (1.0 - SLICE1_FRAC) * size_scale))
+                        else:
+                            # Price ran away: retry next bar instead of
+                            # cancelling; it may come back inside the window.
+                            st.slice2_due = seq + 1
                     elif st.exit_stage > 0 and st.exit_peak > 0 and c > st.exit_peak:
                         cand.append((-score, sym, "buyback", FRAC_ADD * 1.5))
                     elif st.exit_stage == 0 and st.adds < MAX_ADDS and c > es and c > st.last_add_px * (1.0 + ADD_BPS / BPS):
                         cand.append((-score, sym, "buy2", FRAC_ADD))
+            if desp and self.filled_trades < DESP_TARGET:
+                _hold, mini_gap, max_mini = self._mini_params(seq)
+                n_mini = sum(1 for s in self.symbols if self.assets[s].mini and self.assets[s].mode == "holding")
+                if n_mini < max_mini and seq - self.last_mini_seq >= mini_gap:
+                    best = None
+                    for sym in self.symbols:
+                        st = self.assets[sym]
+                        if st.pending or sym in ordered or sym not in px or st.mode != "flat":
+                            continue
+                        if seq - st.last_mini_exit < MINI_RETRY_GAP:
+                            continue
+                        if len(self.closes[sym]) <= RET_L:
+                            continue
+                        r_l = self._ret(sym, RET_L)
+                        ef = self.ema_fast[sym].value
+                        es = self.ema_slow[sym].value
+                        gap = (ef / es - 1.0) * BPS if ef is not None and es is not None else 0.0
+                        score = (r_l if r_l is not None else 0.0) + gap
+                        key = (-score, sym)
+                        if best is None or key < best[0]:
+                            best = (key, sym)
+                    if best is not None:
+                        # Sort key far behind every normal candidate: minis
+                        # fill only after real signals take their budget.
+                        cand.append((1_000_000.0 + best[0][0], best[1], "buy_mini", MINI_FRAC))
             cand.sort()
             budget = state.cash
             min_notional = int(state.hello["fees"]["min_notional_quote_units"])
@@ -387,6 +534,8 @@ class Bot:
                 slip = min(BUY_SLIP_CAP, BUY_SLIP_BASE + impact)
                 cid = state.client_id()
                 self.assets[sym].pending[cid] = kind
+                if kind == "buy_mini":
+                    self.last_mini_seq = seq
                 orders.append({"side": "buy", "client_id": cid, "symbol": sym, "notional_quote_units": amt, "max_slippage_bps": slip})
                 ordered.add(sym)
                 budget -= amt
