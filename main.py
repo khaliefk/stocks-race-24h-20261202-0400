@@ -97,6 +97,7 @@ BUY_SLIP_CAP = 250
 SELL_SLIP = 150
 END_GUARD_MS = 1410 * 60_000   # no fresh entries in the last ~30 bars of a 24h window
 DD_KILL = 0.15        # flatten everything and stop at 15% equity drawdown
+EXPOSURE_CAP_BPS = 7000  # total open-position value cap, share of equity
 
 # --- activity governor ---
 GOV_START = 300       # first seq the governor may act
@@ -523,11 +524,21 @@ class Bot:
             cand.sort()
             budget = state.cash
             min_notional = int(state.hello["fees"]["min_notional_quote_units"])
+            # Portfolio exposure cap: open positions valued at their latest
+            # closes may not exceed EXPOSURE_CAP_BPS of equity. A buy that
+            # would breach the cap shrinks to the remaining room; below the
+            # minimum notional it is skipped and its signal retries next bar.
+            exposure = 0
+            for sym in self.symbols:
+                held = state.positions.get(sym)
+                if held:
+                    exposure += state.value(sym, held.qty)
+            cap_room = state.equity * EXPOSURE_CAP_BPS // BPS - exposure
             for _neg_score, sym, kind, frac in cand:
                 if sym in ordered:
                     continue
                 amt = int(state.equity * frac)
-                amt = min(amt, state.weight_room(sym), budget)
+                amt = min(amt, state.weight_room(sym), budget, cap_room)
                 if amt < min_notional:
                     continue
                 impact = state.impact_bps(sym, amt) or 0
@@ -539,6 +550,7 @@ class Bot:
                 orders.append({"side": "buy", "client_id": cid, "symbol": sym, "notional_quote_units": amt, "max_slippage_bps": slip})
                 ordered.add(sym)
                 budget -= amt
+                cap_room -= amt
 
         return orders
 
